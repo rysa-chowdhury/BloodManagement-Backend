@@ -1,290 +1,530 @@
 require("dotenv").config();
+
 const express = require("express");
 const admin = require("firebase-admin");
-const nodemailer = require("nodemailer");
 const crypto = require("crypto");
 
 const app = express();
-app.use(express.json());
-app.use(express.urlencoded({ extended: false }));
+
+app.use(express.json({ limit: "10kb" }));
 
 const PORT = process.env.PORT || 3000;
-const BASE_URL = requiredEnv("BASE_URL").replace(/\/$/, "");
-const SMTP_USER = requiredEnv("SMTP_USER");
-const SMTP_APP_PASSWORD = requiredEnv("SMTP_APP_PASSWORD");
-const DATABASE_URL = requiredEnv("FIREBASE_DATABASE_URL");
-const SERVICE_ACCOUNT_JSON = requiredEnv("FIREBASE_SERVICE_ACCOUNT_JSON");
 
 function requiredEnv(name) {
-  const value = process.env[name];
-  if (!value) throw new Error(`Missing environment variable: ${name}`);
-  return value;
+    const value = process.env[name];
+
+    if (!value) {
+        throw new Error(`Missing environment variable: ${name}`);
+    }
+
+    return value;
 }
 
+// Firebase configuration
+const DATABASE_URL = requiredEnv("FIREBASE_DATABASE_URL");
+
 let serviceAccount;
+
 try {
-  serviceAccount = JSON.parse(SERVICE_ACCOUNT_JSON);
+    serviceAccount = JSON.parse(
+        requiredEnv("FIREBASE_SERVICE_ACCOUNT_JSON")
+    );
 } catch {
-  throw new Error("FIREBASE_SERVICE_ACCOUNT_JSON must contain valid JSON.");
+    throw new Error("Invalid Firebase service account JSON.");
 }
 
 admin.initializeApp({
-  credential: admin.credential.cert(serviceAccount),
-  databaseURL: DATABASE_URL
+    credential: admin.credential.cert(serviceAccount),
+    databaseURL: DATABASE_URL
 });
 
 const db = admin.database();
-const mailer = nodemailer.createTransport({
-  service: "gmail",
-  auth: { user: SMTP_USER, pass: SMTP_APP_PASSWORD }
-});
 
-function sha256(value) {
-  return crypto.createHash("sha256").update(value).digest("hex");
-}
+// EmailJS configuration
+const EMAILJS_SERVICE_ID = requiredEnv("EMAILJS_SERVICE_ID");
+const EMAILJS_TEMPLATE_ID = requiredEnv("EMAILJS_TEMPLATE_ID");
+const EMAILJS_PUBLIC_KEY = requiredEnv("EMAILJS_PUBLIC_KEY");
+const EMAILJS_PRIVATE_KEY = requiredEnv("EMAILJS_PRIVATE_KEY");
 
+const OTP_EXPIRY = 5 * 60 * 1000;
+const OTP_COOLDOWN = 60 * 1000;
+const MAX_ATTEMPTS = 5;
+
+// Helpers
 function makeId() {
-  return crypto.randomUUID().replace(/-/g, "");
+    return crypto.randomUUID().replace(/-/g, "");
 }
 
+function generateOTP() {
+    return crypto.randomInt(100000, 1000000).toString();
+}
+
+function hashOTP(otpId, otp) {
+    return crypto
+        .createHash("sha256")
+        .update(`${otpId}:${otp}`)
+        .digest("hex");
+}
+
+// Firebase authentication middleware
 async function requireFirebaseUser(req, res, next) {
-  try {
-    const header = req.headers.authorization || "";
-    const match = header.match(/^Bearer (.+)$/i);
-    if (!match) return res.status(401).json({ error: "Missing Firebase ID token." });
-
-    const decoded = await admin.auth().verifyIdToken(match[1]);
-    if (!decoded.uid || !decoded.email) {
-      return res.status(401).json({ error: "Your account must have a registered email." });
-    }
-
-    req.firebaseUser = decoded;
-    next();
-  } catch (error) {
-    console.error("Token verification failed:", error.message);
-    return res.status(401).json({ error: "Invalid or expired login session. Sign in again." });
-  }
-}
-
-// Start an email-authorization request. This does NOT process real money.
-app.post("/api/payment-authorizations", requireFirebaseUser, async (req, res) => {
-  try {
-    const uid = req.firebaseUser.uid;
-    const email = req.firebaseUser.email;
-    const amount = Number(req.body.amount);
-    const senderComment = String(req.body.senderComment || "").trim().slice(0, 500);
-
-    if (!Number.isFinite(amount) || amount < 10 || amount > 500000) {
-      return res.status(400).json({ error: "Amount must be between 10 and 500000." });
-    }
-
-    const authorizationId = makeId();
-    const rawToken = crypto.randomBytes(32).toString("hex");
-    const tokenHash = sha256(rawToken);
-    const now = Date.now();
-    const expiresAt = now + 15 * 60 * 1000;
-
-    const record = {
-      authorizationId,
-      userId: uid,
-      userEmail: email,
-      amount,
-      senderComment,
-      status: "PENDING",
-      createdAt: admin.database.ServerValue.TIMESTAMP,
-      expiresAt
-    };
-
-    await db.ref(`PaymentAuthorizations/${uid}/${authorizationId}`).set(record);
-    await db.ref(`AuthorizationTokens/${tokenHash}`).set({
-      userId: uid,
-      authorizationId,
-      expiresAt
-    });
-
-    const approvalUrl = `${BASE_URL}/approve?token=${encodeURIComponent(rawToken)}`;
-    const html = `
-      <div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;padding:24px">
-        <h2>Payment Authorization Request</h2>
-        <p>A simulated payment authorization was requested for your Blood Donor Management account.</p>
-        <p><b>Amount:</b> ৳${amount.toFixed(2)}</p>
-        <p><b>Account:</b> ${escapeHtml(email)}</p>
-        <p>This is a DEMO authorization only. No money will be transferred.</p>
-        <p>The link expires in 15 minutes.</p>
-        <p><a href="${approvalUrl}" style="display:inline-block;background:#b71c1c;color:white;padding:13px 22px;text-decoration:none;border-radius:6px">Review Authorization</a></p>
-        <p>If you did not request this, ignore this email.</p>
-      </div>`;
-
     try {
-      await mailer.sendMail({
-        from: `"Blood Donor Management" <${SMTP_USER}>`,
-        to: email,
-        subject: "Authorize your simulated payment",
-        html
-      });
-    } catch (mailError) {
-      console.error("Email send failed:", mailError);
-      await db.ref(`PaymentAuthorizations/${uid}/${authorizationId}/status`).set("EMAIL_FAILED");
-      await db.ref(`AuthorizationTokens/${tokenHash}`).remove();
-      return res.status(502).json({ error: "Could not send authorization email. Check SMTP settings." });
+        const header = req.headers.authorization || "";
+
+        const match = header.match(/^Bearer (.+)$/i);
+
+        if (!match) {
+            return res.status(401).json({
+                success: false,
+                message: "Firebase login token required."
+            });
+        }
+
+        const decoded = await admin.auth().verifyIdToken(match[1]);
+
+        if (!decoded.uid || !decoded.email) {
+            return res.status(401).json({
+                success: false,
+                message: "Verified account email required."
+            });
+        }
+
+        req.firebaseUser = decoded;
+
+        next();
+
+    } catch (error) {
+        console.error("Authentication error:", error.message);
+
+        return res.status(401).json({
+            success: false,
+            message: "Invalid or expired login session."
+        });
     }
-
-    return res.json({
-      authorizationId,
-      status: "PENDING",
-      message: "Authorization email sent. Open your email and approve it."
-    });
-  } catch (error) {
-    console.error("Create authorization error:", error);
-    return res.status(500).json({ error: "Could not create authorization request." });
-  }
-});
-
-// GET only displays a confirmation page. Email security scanners cannot approve by opening the link.
-app.get("/approve", async (req, res) => {
-  const token = String(req.query.token || "");
-  if (!/^[a-f0-9]{64}$/i.test(token)) {
-    return res.status(400).send(simplePage("Invalid link", "This authorization link is invalid."));
-  }
-
-  const tokenHash = sha256(token);
-  const snap = await db.ref(`AuthorizationTokens/${tokenHash}`).get();
-  if (!snap.exists()) {
-    return res.status(410).send(simplePage("Link unavailable", "This link may have expired or already been used."));
-  }
-
-  const info = snap.val();
-  if (Date.now() > Number(info.expiresAt)) {
-    await db.ref(`AuthorizationTokens/${tokenHash}`).remove();
-    return res.status(410).send(simplePage("Link expired", "Please return to the app and request a new authorization email."));
-  }
-
-  return res.send(`
-    <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>Approve simulated payment</title></head>
-    <body style="font-family:Arial,sans-serif;max-width:520px;margin:40px auto;padding:20px">
-      <h2>Approve simulated payment?</h2>
-      <p>Press the button below only if you requested this authorization.</p>
-      <p><b>This is a demo only. No money will be transferred.</b></p>
-      <form method="POST" action="/approve">
-        <input type="hidden" name="token" value="${escapeHtml(token)}">
-        <button type="submit" style="background:#b71c1c;color:white;border:0;padding:14px 22px;border-radius:6px;font-size:16px">
-          APPROVE AUTHORIZATION
-        </button>
-      </form>
-    </body></html>`);
-});
-
-// Actual approval happens only after the user presses the POST form button.
-app.post("/approve", async (req, res) => {
-  try {
-    const token = String(req.body.token || "");
-    if (!/^[a-f0-9]{64}$/i.test(token)) {
-      return res.status(400).send(simplePage("Invalid link", "This authorization link is invalid."));
-    }
-
-    const tokenHash = sha256(token);
-    const tokenRef = db.ref(`AuthorizationTokens/${tokenHash}`);
-    const tokenSnap = await tokenRef.get();
-    if (!tokenSnap.exists()) {
-      return res.status(410).send(simplePage("Link unavailable", "This link may have expired or already been used."));
-    }
-
-    const tokenInfo = tokenSnap.val();
-    if (Date.now() > Number(tokenInfo.expiresAt)) {
-      await tokenRef.remove();
-      return res.status(410).send(simplePage("Link expired", "Return to the app and request a new email."));
-    }
-
-    const authRef = db.ref(`PaymentAuthorizations/${tokenInfo.userId}/${tokenInfo.authorizationId}`);
-    let claimed = false;
-
-    await authRef.transaction(current => {
-      if (!current || current.status !== "PENDING" || Date.now() > Number(current.expiresAt)) {
-        return;
-      }
-      claimed = true;
-      current.status = "APPROVING";
-      current.approvedAt = Date.now();
-      return current;
-    });
-
-    if (!claimed) {
-      return res.status(409).send(simplePage("Already processed", "This authorization was already used or is no longer pending."));
-    }
-
-    const authSnap = await authRef.get();
-    const authorization = authSnap.val();
-    const transactionId = "DEMO-" + makeId().slice(0, 12).toUpperCase();
-
-    const paymentRecord = {
-      paymentId: tokenInfo.authorizationId,
-      transactionId,
-      userId: authorization.userId,
-      userEmail: authorization.userEmail,
-      amount: authorization.amount,
-      method: "bKash_DEMO",
-      status: "SIMULATED_SUCCESS",
-      demo: true,
-      paymentType: "SIMULATED",
-      createdAt: admin.database.ServerValue.TIMESTAMP
-    };
-    if (authorization.senderComment) paymentRecord.senderComment = authorization.senderComment;
-
-    await db.ref(`DemoPayments/${authorization.userId}/${tokenInfo.authorizationId}`).set(paymentRecord);
-    await authRef.update({
-      status: "APPROVED",
-      transactionId,
-      completedAt: admin.database.ServerValue.TIMESTAMP
-    });
-    await tokenRef.remove();
-
-    return res.send(simplePage(
-      "Authorization successful",
-      "Your simulated payment has been approved. Return to the app to see SIMULATED SUCCESS. No money was transferred."
-    ));
-  } catch (error) {
-    console.error("Approval error:", error);
-    return res.status(500).send(simplePage("Error", "We could not complete this authorization. Please contact the app administrator."));
-  }
-});
-
-// The app polls this endpoint to learn whether the email button was approved.
-app.get("/api/payment-authorizations/:authorizationId", requireFirebaseUser, async (req, res) => {
-  try {
-    const uid = req.firebaseUser.uid;
-    const id = String(req.params.authorizationId || "");
-    if (!/^[a-f0-9]{32}$/i.test(id)) {
-      return res.status(400).json({ error: "Invalid authorization ID." });
-    }
-
-    const snap = await db.ref(`PaymentAuthorizations/${uid}/${id}`).get();
-    if (!snap.exists()) return res.status(404).json({ error: "Authorization not found." });
-
-    const record = snap.val();
-    return res.json({
-      authorizationId: id,
-      status: record.status,
-      transactionId: record.transactionId || null,
-      amount: record.amount
-    });
-  } catch (error) {
-    console.error("Status check error:", error);
-    return res.status(500).json({ error: "Could not check authorization status." });
-  }
-});
-
-function escapeHtml(value) {
-  return String(value).replace(/[&<>"']/g, ch => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-  }[ch]));
 }
 
-function simplePage(title, message) {
-  return `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>${escapeHtml(title)}</title></head><body style="font-family:Arial,sans-serif;max-width:520px;margin:40px auto;padding:20px">
-  <h2>${escapeHtml(title)}</h2><p>${escapeHtml(message)}</p></body></html>`;
+// Send OTP through EmailJS
+async function sendEmailOTP(email, otp) {
+
+    const response = await fetch(
+        "https://api.emailjs.com/api/v1.0/email/send",
+        {
+            method: "POST",
+
+            headers: {
+                "Content-Type": "application/json"
+            },
+
+            body: JSON.stringify({
+
+                service_id: EMAILJS_SERVICE_ID,
+
+                template_id: EMAILJS_TEMPLATE_ID,
+
+                user_id: EMAILJS_PUBLIC_KEY,
+
+                accessToken: EMAILJS_PRIVATE_KEY,
+
+                template_params: {
+                    email: email,
+                    passcode: otp,
+                    time: "5 minutes"
+                }
+
+            })
+        }
+    );
+
+    const responseText = await response.text();
+
+    if (!response.ok) {
+        console.error("EmailJS error:", responseText);
+
+        throw new Error("EmailJS could not send OTP.");
+    }
+
+    return true;
 }
 
-app.get("/", (_req, res) => res.send("Blood Management payment authorization backend is running. Demo only."));
-app.listen(PORT, () => console.log(`Server listening on port ${PORT}`));
+// ======================================
+// SEND PAYMENT OTP
+// ======================================
+
+app.post(
+    "/api/payment-otp/send",
+    requireFirebaseUser,
+    async (req, res) => {
+
+        try {
+            const uid = req.firebaseUser.uid;
+            const email = req.firebaseUser.email;
+
+            const amount = Number(req.body.amount);
+
+            const method = String(req.body.method || "");
+
+            const senderComment = String(
+                req.body.senderComment || ""
+            ).trim();
+
+            const allowedMethods = [
+                "Card_DEMO",
+                "bKash_DEMO",
+                "Nagad_DEMO"
+            ];
+
+            if (
+                !Number.isFinite(amount) ||
+                amount < 10 ||
+                amount > 500000
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Amount must be between 10 and 500000 BDT."
+                });
+            }
+
+            if (!allowedMethods.includes(method)) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid payment method."
+                });
+            }
+
+            if (senderComment.length > 500) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Message must be within 500 characters."
+                });
+            }
+
+            // Rate limit
+            const rateRef = db.ref(`PaymentOTPRateLimits/${uid}`);
+
+            const rateSnap = await rateRef.get();
+
+            if (rateSnap.exists()) {
+
+                const lastSent = Number(rateSnap.val().lastSentAt);
+
+                if (Date.now() - lastSent < OTP_COOLDOWN) {
+                    return res.status(429).json({
+                        success: false,
+                        message: "Please wait before requesting another OTP."
+                    });
+                }
+            }
+
+            await rateRef.set({
+                lastSentAt: Date.now()
+            });
+
+            const otpId = makeId();
+
+            const otp = generateOTP();
+
+            const otpHash = hashOTP(otpId, otp);
+
+            const now = Date.now();
+
+            const expiresAt = now + OTP_EXPIRY;
+
+            const otpRecord = {
+
+                otpId: otpId,
+
+                userId: uid,
+
+                userEmail: email,
+
+                otpHash: otpHash,
+
+                amount: amount,
+
+                method: method,
+
+                senderComment: senderComment,
+
+                status: "PENDING",
+
+                attempts: 0,
+
+                createdAt: admin.database.ServerValue.TIMESTAMP,
+
+                expiresAt: expiresAt
+            };
+
+            await db.ref(
+                `PaymentOTPs/${uid}/${otpId}`
+            ).set(otpRecord);
+
+            try {
+
+                await sendEmailOTP(email, otp);
+
+            } catch (emailError) {
+
+                await db.ref(
+                    `PaymentOTPs/${uid}/${otpId}`
+                ).remove();
+
+                console.error(emailError);
+
+                return res.status(502).json({
+                    success: false,
+                    message: "Could not send OTP email. Please check EmailJS settings."
+                });
+            }
+
+            return res.json({
+
+                success: true,
+
+                otpId: otpId,
+
+                message: "OTP sent successfully.",
+
+                expiresIn: 300
+
+            });
+
+        } catch (error) {
+
+            console.error("Send OTP error:", error);
+
+            return res.status(500).json({
+                success: false,
+                message: "Could not process OTP request."
+            });
+        }
+    }
+);
+
+// ======================================
+// VERIFY PAYMENT OTP
+// ======================================
+
+app.post(
+    "/api/payment-otp/verify",
+    requireFirebaseUser,
+    async (req, res) => {
+
+        try {
+
+            const uid = req.firebaseUser.uid;
+
+            const otpId = String(req.body.otpId || "");
+
+            const otp = String(req.body.otp || "");
+
+            if (!/^[a-f0-9]{32}$/i.test(otpId)) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid OTP request."
+                });
+            }
+
+            if (!/^\d{6}$/.test(otp)) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Enter a valid 6-digit OTP."
+                });
+            }
+
+            const otpRef = db.ref(
+                `PaymentOTPs/${uid}/${otpId}`
+            );
+
+            const otpSnap = await otpRef.get();
+
+            if (!otpSnap.exists()) {
+                return res.status(404).json({
+                    success: false,
+                    message: "OTP not found. Request a new OTP."
+                });
+            }
+
+            const record = otpSnap.val();
+
+            if (record.status !== "PENDING") {
+                return res.status(400).json({
+                    success: false,
+                    message: "OTP has already been used or is unavailable."
+                });
+            }
+
+            if (Date.now() > Number(record.expiresAt)) {
+
+                await otpRef.update({
+                    status: "EXPIRED"
+                });
+
+                return res.status(400).json({
+                    success: false,
+                    message: "OTP expired. Request a new OTP."
+                });
+            }
+
+            // Limit incorrect attempts
+            if (Number(record.attempts) >= MAX_ATTEMPTS) {
+
+                await otpRef.update({
+                    status: "LOCKED"
+                });
+
+                return res.status(429).json({
+                    success: false,
+                    message: "Too many attempts. Request a new OTP."
+                });
+            }
+
+            const submittedHash = hashOTP(otpId, otp);
+
+            const correct = crypto.timingSafeEqual(
+                Buffer.from(submittedHash, "hex"),
+                Buffer.from(record.otpHash, "hex")
+            );
+
+            if (!correct) {
+
+                const newAttempts = Number(record.attempts) + 1;
+
+                await otpRef.update({
+
+                    attempts: newAttempts,
+
+                    status: newAttempts >= MAX_ATTEMPTS
+                        ? "LOCKED"
+                        : "PENDING"
+
+                });
+
+                return res.status(400).json({
+                    success: false,
+                    message: "Incorrect OTP."
+                });
+            }
+
+            // Claim OTP atomically to prevent reuse
+            let claimed = false;
+
+            await otpRef.transaction(current => {
+
+                if (
+                    !current ||
+                    current.status !== "PENDING" ||
+                    Date.now() > Number(current.expiresAt) ||
+                    Number(current.attempts) >= MAX_ATTEMPTS
+                ) {
+                    return;
+                }
+
+                current.status = "PROCESSING";
+
+                current.verifiedAt = Date.now();
+
+                claimed = true;
+
+                return current;
+            });
+
+            if (!claimed) {
+                return res.status(409).json({
+                    success: false,
+                    message: "OTP is no longer available."
+                });
+            }
+
+            const transactionId =
+                "DEMO-" + makeId().slice(0, 12).toUpperCase();
+
+            const paymentId = otpId;
+
+            const paymentRecord = {
+
+                paymentId: paymentId,
+
+                transactionId: transactionId,
+
+                userId: uid,
+
+                userEmail: record.userEmail,
+
+                amount: record.amount,
+
+                method: record.method,
+
+                status: "SIMULATED_SUCCESS",
+
+                demo: true,
+
+                paymentType: "SIMULATED",
+
+                createdAt: admin.database.ServerValue.TIMESTAMP
+            };
+
+            if (record.senderComment) {
+                paymentRecord.senderComment = record.senderComment;
+            }
+
+            await db.ref(
+                `DemoPayments/${uid}/${paymentId}`
+            ).set(paymentRecord);
+
+            await otpRef.update({
+
+                status: "COMPLETED",
+
+                transactionId: transactionId,
+
+                completedAt: admin.database.ServerValue.TIMESTAMP,
+
+                otpHash: null
+
+            });
+
+            return res.json({
+
+                success: true,
+
+                message: "OTP verified. Demo payment saved successfully.",
+
+                paymentId: paymentId,
+
+                transactionId: transactionId,
+
+                status: "SIMULATED_SUCCESS",
+
+                demo: true
+
+            });
+
+        } catch (error) {
+
+            console.error("OTP verification error:", error);
+
+            return res.status(500).json({
+                success: false,
+                message: "Could not verify OTP or save payment."
+            });
+        }
+    }
+);
+
+// ======================================
+// SERVER STATUS
+// ======================================
+
+app.get("/", (req, res) => {
+
+    res.send(
+        "Blood Management OTP Backend is running. Demo payments only."
+    );
+
+});
+
+app.listen(PORT, () => {
+
+    console.log(`Server running on port ${PORT}`);
+
+});
