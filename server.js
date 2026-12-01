@@ -10,6 +10,10 @@ app.use(express.json({ limit: "10kb" }));
 
 const PORT = process.env.PORT || 3000;
 
+// ======================================
+// ENVIRONMENT VARIABLES
+// ======================================
+
 function requiredEnv(name) {
     const value = process.env[name];
 
@@ -19,8 +23,6 @@ function requiredEnv(name) {
 
     return value;
 }
-
-// Firebase configuration
 
 const DATABASE_URL = requiredEnv("FIREBASE_DATABASE_URL");
 
@@ -35,20 +37,26 @@ admin.initializeApp({
 
 const db = admin.database();
 
-// EmailJS configuration
+// ======================================
+// EMAILJS CONFIGURATION
+// ======================================
 
 const EMAILJS_SERVICE_ID = requiredEnv("EMAILJS_SERVICE_ID");
 const EMAILJS_TEMPLATE_ID = requiredEnv("EMAILJS_TEMPLATE_ID");
 const EMAILJS_PUBLIC_KEY = requiredEnv("EMAILJS_PUBLIC_KEY");
 const EMAILJS_PRIVATE_KEY = requiredEnv("EMAILJS_PRIVATE_KEY");
 
-// OTP settings
+// ======================================
+// OTP SETTINGS
+// ======================================
 
 const OTP_EXPIRY = 5 * 60 * 1000;
 const OTP_COOLDOWN = 60 * 1000;
 const MAX_ATTEMPTS = 5;
 
-// Helpers
+// ======================================
+// HELPERS
+// ======================================
 
 function makeId() {
     return crypto.randomUUID().replace(/-/g, "");
@@ -81,7 +89,9 @@ function safeCompareHash(a, b) {
     );
 }
 
-// Firebase authentication
+// ======================================
+// FIREBASE AUTHENTICATION
+// ======================================
 
 async function requireFirebaseUser(req, res, next) {
     try {
@@ -108,6 +118,8 @@ async function requireFirebaseUser(req, res, next) {
         next();
 
     } catch (error) {
+        console.error("Authentication error:", error.message);
+
         return res.status(401).json({
             success: false,
             message: "Invalid or expired session."
@@ -115,7 +127,9 @@ async function requireFirebaseUser(req, res, next) {
     }
 }
 
-// Email OTP
+// ======================================
+// EMAIL OTP
+// ======================================
 
 async function sendEmailOTP(email, otp) {
     const response = await fetch(
@@ -131,7 +145,7 @@ async function sendEmailOTP(email, otp) {
                 user_id: EMAILJS_PUBLIC_KEY,
                 accessToken: EMAILJS_PRIVATE_KEY,
                 template_params: {
-                    email: email,
+                    email,
                     passcode: otp,
                     time: "5 minutes"
                 }
@@ -140,15 +154,18 @@ async function sendEmailOTP(email, otp) {
     );
 
     if (!response.ok) {
+        const errorText = await response.text();
+        console.error("EmailJS error:", errorText);
         throw new Error("EmailJS failed.");
     }
 }
 
-// Rate limiting
+// ======================================
+// RATE LIMIT
+// ======================================
 
 async function checkRateLimit(uid) {
     const ref = db.ref(`PaymentOTPRateLimits/${uid}`);
-
     const now = Date.now();
 
     const result = await ref.transaction(current => {
@@ -159,13 +176,17 @@ async function checkRateLimit(uid) {
             return;
         }
 
-        return { lastSentAt: now };
+        return {
+            lastSentAt: now
+        };
     });
 
     return result.committed;
 }
 
+// ======================================
 // SEND OTP
+// ======================================
 
 app.post(
     "/api/payment-otp/send",
@@ -177,6 +198,7 @@ app.post(
 
             const amount = Number(req.body.amount);
             const method = String(req.body.method || "");
+
             const senderComment = String(
                 req.body.senderComment || ""
             ).trim();
@@ -245,6 +267,7 @@ app.post(
 
             try {
                 await sendEmailOTP(email, otp);
+
             } catch (error) {
                 await otpRef.remove();
 
@@ -262,7 +285,7 @@ app.post(
             });
 
         } catch (error) {
-            console.error(error);
+            console.error("Send OTP error:", error);
 
             return res.status(500).json({
                 success: false,
@@ -272,7 +295,9 @@ app.post(
     }
 );
 
-// VERIFY OTP AND CREATE DEMO PAYMENT
+// ======================================
+// VERIFY OTP + CREATE DEMO PAYMENT
+// ======================================
 
 app.post(
     "/api/payment-otp/verify",
@@ -304,45 +329,89 @@ app.post(
 
             const submittedHash = hashOTP(otpId, otp);
 
+            // ----------------------------------
+            // STEP 1: CLAIM OR RESUME OTP
+            // ----------------------------------
+
+            const proposedTransactionId =
+                "DEMO-" + makeId().slice(0, 12).toUpperCase();
+
             const transactionResult = await otpRef.transaction(
                 current => {
-                    if (!current) return;
-
-                    if (current.status !== "PENDING") return;
-
-                    if (Date.now() >= Number(current.expiresAt)) {
-                        current.status = "EXPIRED";
-                        return current;
+                    if (!current) {
+                        return;
                     }
 
-                    if (Number(current.attempts || 0) >= MAX_ATTEMPTS) {
-                        current.status = "LOCKED";
-                        return current;
+                    // Already completed: do not process again.
+                    if (current.status === "COMPLETED") {
+                        return;
                     }
 
-                    if (!safeCompareHash(
-                        current.otpHash,
-                        submittedHash
-                    )) {
-                        current.attempts =
-                            Number(current.attempts || 0) + 1;
-
-                        if (current.attempts >= MAX_ATTEMPTS) {
-                            current.status = "LOCKED";
+                    // Expired OTP.
+                    if (current.status === "PENDING") {
+                        if (Date.now() >= Number(current.expiresAt)) {
+                            current.status = "EXPIRED";
+                            return current;
                         }
 
+                        if (
+                            Number(current.attempts || 0) >= MAX_ATTEMPTS
+                        ) {
+                            current.status = "LOCKED";
+                            return current;
+                        }
+
+                        // Incorrect OTP.
+                        if (!safeCompareHash(
+                            current.otpHash,
+                            submittedHash
+                        )) {
+                            current.attempts =
+                                Number(current.attempts || 0) + 1;
+
+                            if (current.attempts >= MAX_ATTEMPTS) {
+                                current.status = "LOCKED";
+                            }
+
+                            return current;
+                        }
+
+                        // Correct OTP: claim processing.
+                        current.status = "PROCESSING";
+
+                        current.verifiedAt = Date.now();
+
+                        current.transactionId =
+                            current.transactionId ||
+                            proposedTransactionId;
+
                         return current;
                     }
 
-                    current.status = "PROCESSING";
-                    current.verifiedAt = Date.now();
+                    // Resume an interrupted processing request.
+                    if (current.status === "PROCESSING") {
+                        if (!safeCompareHash(
+                            current.otpHash,
+                            submittedHash
+                        )) {
+                            return;
+                        }
 
-                    return current;
+                        current.transactionId =
+                            current.transactionId ||
+                            proposedTransactionId;
+
+                        return current;
+                    }
+
+                    // Locked or expired.
+                    return;
                 },
                 undefined,
                 false
             );
 
+            // Always read the latest Firebase record.
             const snap = await otpRef.get();
             const record = snap.val();
 
@@ -353,35 +422,35 @@ app.post(
                 });
             }
 
-            if (!transactionResult.committed) {
-                if (record.status === "EXPIRED") {
-                    return res.status(400).json({
-                        success: false,
-                        message: "OTP expired. Request a new OTP."
-                    });
-                }
+            // ----------------------------------
+            // STEP 2: CHECK OTP STATUS
+            // ----------------------------------
 
-                if (record.status === "LOCKED") {
-                    return res.status(429).json({
-                        success: false,
-                        message: "OTP locked. Request a new OTP."
-                    });
-                }
+            if (record.status === "EXPIRED") {
+                return res.status(400).json({
+                    success: false,
+                    message: "OTP expired. Request a new OTP."
+                });
+            }
 
-                if (record.status === "COMPLETED") {
-                    return res.status(409).json({
-                        success: false,
-                        message: "Payment already completed."
-                    });
-                }
+            if (record.status === "LOCKED") {
+                return res.status(429).json({
+                    success: false,
+                    message: "OTP locked. Request a new OTP."
+                });
+            }
 
-                if (record.status === "PROCESSING") {
-                    return res.status(409).json({
-                        success: false,
-                        message: "Payment is already processing."
-                    });
-                }
+            if (record.status === "COMPLETED") {
+                return res.status(409).json({
+                    success: false,
+                    message: "Payment already completed.",
+                    paymentId: otpId,
+                    transactionId: record.transactionId
+                });
+            }
 
+            // Wrong OTP: transaction commits with PENDING status.
+            if (record.status === "PENDING") {
                 return res.status(400).json({
                     success: false,
                     message: "Incorrect OTP.",
@@ -393,18 +462,33 @@ app.post(
             }
 
             if (record.status !== "PROCESSING") {
-                return res.status(400).json({
+                return res.status(409).json({
                     success: false,
-                    message: "OTP verification failed."
+                    message: "OTP verification conflict."
                 });
             }
 
-            // Create unique demo payment
+            // Ensure the submitted OTP is correct before resuming.
+            if (!safeCompareHash(
+                record.otpHash,
+                submittedHash
+            )) {
+                return res.status(409).json({
+                    success: false,
+                    message: "OTP verification conflict."
+                });
+            }
 
-            const transactionId =
-                "DEMO-" + makeId().slice(0, 12).toUpperCase();
+            // ----------------------------------
+            // STEP 3: CREATE IDEMPOTENT PAYMENT
+            // ----------------------------------
 
             const paymentId = otpId;
+            const transactionId = record.transactionId;
+
+            if (!transactionId) {
+                throw new Error("Missing transaction ID.");
+            }
 
             const paymentRef = db.ref(
                 `DemoPayments/${uid}/${paymentId}`
@@ -420,7 +504,7 @@ app.post(
                 status: "SIMULATED_SUCCESS",
                 demo: true,
                 paymentType: "SIMULATED",
-                createdAt: Date.now()
+                createdAt: record.verifiedAt || Date.now()
             };
 
             if (record.senderComment) {
@@ -429,19 +513,40 @@ app.post(
 
             const paymentResult = await paymentRef.transaction(
                 current => {
-                    if (current) return;
+                    // Create only once.
+                    if (current) {
+                        return;
+                    }
+
                     return paymentRecord;
                 },
                 undefined,
                 false
             );
 
-            if (!paymentResult.committed) {
+            // If it already exists, verify that it belongs
+            // to this same OTP transaction.
+            const paymentSnap = await paymentRef.get();
+            const existingPayment = paymentSnap.val();
+
+            if (!existingPayment) {
+                throw new Error("Payment record was not saved.");
+            }
+
+            if (
+                existingPayment.paymentId !== paymentId ||
+                existingPayment.transactionId !== transactionId ||
+                existingPayment.userId !== uid
+            ) {
                 return res.status(409).json({
                     success: false,
-                    message: "Payment record already exists."
+                    message: "Payment record conflict."
                 });
             }
+
+            // ----------------------------------
+            // STEP 4: COMPLETE OTP
+            // ----------------------------------
 
             await otpRef.update({
                 status: "COMPLETED",
@@ -449,6 +554,10 @@ app.post(
                 completedAt: Date.now(),
                 otpHash: null
             });
+
+            // ----------------------------------
+            // STEP 5: SUCCESS RESPONSE
+            // ----------------------------------
 
             return res.json({
                 success: true,
@@ -472,7 +581,9 @@ app.post(
     }
 );
 
-// Server status
+// ======================================
+// SERVER STATUS
+// ======================================
 
 app.get("/", (req, res) => {
     res.send("Blood Management OTP Backend is running.");
