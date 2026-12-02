@@ -99,6 +99,8 @@ async function requireFirebaseUser(req, res, next) {
         const match = header.match(/^Bearer (.+)$/i);
 
         if (!match) {
+            console.log("AUTH FAILED: Missing Bearer token.");
+
             return res.status(401).json({
                 success: false,
                 message: "Login required."
@@ -108,6 +110,8 @@ async function requireFirebaseUser(req, res, next) {
         const decoded = await admin.auth().verifyIdToken(match[1]);
 
         if (!decoded.uid || !decoded.email || !decoded.email_verified) {
+            console.log("AUTH FAILED: Email verification required.");
+
             return res.status(401).json({
                 success: false,
                 message: "Verified email account required."
@@ -115,6 +119,7 @@ async function requireFirebaseUser(req, res, next) {
         }
 
         req.firebaseUser = decoded;
+
         next();
 
     } catch (error) {
@@ -155,7 +160,9 @@ async function sendEmailOTP(email, otp) {
 
     if (!response.ok) {
         const errorText = await response.text();
+
         console.error("EmailJS error:", errorText);
+
         throw new Error("EmailJS failed.");
     }
 }
@@ -169,6 +176,7 @@ async function checkRateLimit(uid) {
     const now = Date.now();
 
     const result = await ref.transaction(current => {
+
         if (
             current &&
             now - Number(current.lastSentAt || 0) < OTP_COOLDOWN
@@ -192,6 +200,9 @@ app.post(
     "/api/payment-otp/send",
     requireFirebaseUser,
     async (req, res) => {
+
+        console.log("========== SEND OTP START ==========");
+
         try {
             const uid = req.firebaseUser.uid;
             const email = req.firebaseUser.email;
@@ -265,17 +276,26 @@ app.post(
                 expiresAt: now + OTP_EXPIRY
             });
 
+            console.log("OTP RECORD CREATED.");
+            console.log("OTP ID LENGTH:", otpId.length);
+            console.log("OTP STATUS: PENDING");
+
             try {
                 await sendEmailOTP(email, otp);
 
             } catch (error) {
                 await otpRef.remove();
 
+                console.error("OTP EMAIL FAILED:", error.message);
+
                 return res.status(502).json({
                     success: false,
                     message: "Could not send OTP email."
                 });
             }
+
+            console.log("OTP EMAIL SENT SUCCESSFULLY.");
+            console.log("========== SEND OTP END ==========");
 
             return res.json({
                 success: true,
@@ -303,13 +323,22 @@ app.post(
     "/api/payment-otp/verify",
     requireFirebaseUser,
     async (req, res) => {
+
+        console.log("========== OTP VERIFY START ==========");
+
         try {
             const uid = req.firebaseUser.uid;
 
-            const otpId = String(req.body.otpId || "");
-            const otp = String(req.body.otp || "");
+            const otpId = String(req.body.otpId || "").trim();
+            const otp = String(req.body.otp || "").trim();
+
+            console.log("OTP VERIFY REQUEST RECEIVED");
+            console.log("OTP ID VALID:", /^[a-f0-9]{32}$/i.test(otpId));
+            console.log("OTP LENGTH:", otp.length);
 
             if (!/^[a-f0-9]{32}$/i.test(otpId)) {
+                console.log("VERIFY FAILED: Invalid OTP ID.");
+
                 return res.status(400).json({
                     success: false,
                     message: "Invalid OTP request."
@@ -317,6 +346,8 @@ app.post(
             }
 
             if (!/^\d{6}$/.test(otp)) {
+                console.log("VERIFY FAILED: Invalid OTP format.");
+
                 return res.status(400).json({
                     success: false,
                     message: "Enter a valid 6-digit OTP."
@@ -329,6 +360,8 @@ app.post(
 
             const submittedHash = hashOTP(otpId, otp);
 
+            console.log("FIREBASE OTP PATH CREATED.");
+
             // ----------------------------------
             // STEP 1: CLAIM OR RESUME OTP
             // ----------------------------------
@@ -338,19 +371,36 @@ app.post(
 
             const transactionResult = await otpRef.transaction(
                 current => {
+
                     if (!current) {
+                        console.log("TRANSACTION: OTP RECORD NOT FOUND.");
                         return;
                     }
 
-                    // Already completed: do not process again.
+                    console.log(
+                        "TRANSACTION CURRENT STATUS:",
+                        current.status
+                    );
+
+                    // Already completed.
                     if (current.status === "COMPLETED") {
+                        console.log("TRANSACTION: ALREADY COMPLETED.");
                         return;
                     }
 
-                    // Expired OTP.
+                    // ----------------------------------
+                    // PENDING OTP
+                    // ----------------------------------
+
                     if (current.status === "PENDING") {
-                        if (Date.now() >= Number(current.expiresAt)) {
+
+                        if (
+                            Date.now() >= Number(current.expiresAt)
+                        ) {
                             current.status = "EXPIRED";
+
+                            console.log("TRANSACTION: OTP EXPIRED.");
+
                             return current;
                         }
 
@@ -358,14 +408,25 @@ app.post(
                             Number(current.attempts || 0) >= MAX_ATTEMPTS
                         ) {
                             current.status = "LOCKED";
+
+                            console.log("TRANSACTION: OTP LOCKED.");
+
                             return current;
                         }
 
-                        // Incorrect OTP.
-                        if (!safeCompareHash(
+                        const hashMatches = safeCompareHash(
                             current.otpHash,
                             submittedHash
-                        )) {
+                        );
+
+                        console.log(
+                            "TRANSACTION HASH MATCH:",
+                            hashMatches
+                        );
+
+                        // Incorrect OTP.
+                        if (!hashMatches) {
+
                             current.attempts =
                                 Number(current.attempts || 0) + 1;
 
@@ -373,10 +434,15 @@ app.post(
                                 current.status = "LOCKED";
                             }
 
+                            console.log(
+                                "TRANSACTION WRONG OTP. ATTEMPTS:",
+                                current.attempts
+                            );
+
                             return current;
                         }
 
-                        // Correct OTP: claim processing.
+                        // Correct OTP.
                         current.status = "PROCESSING";
 
                         current.verifiedAt = Date.now();
@@ -385,15 +451,34 @@ app.post(
                             current.transactionId ||
                             proposedTransactionId;
 
+                        console.log(
+                            "TRANSACTION: OTP CORRECT. PROCESSING."
+                        );
+
                         return current;
                     }
 
-                    // Resume an interrupted processing request.
+                    // ----------------------------------
+                    // RESUME PROCESSING
+                    // ----------------------------------
+
                     if (current.status === "PROCESSING") {
-                        if (!safeCompareHash(
+
+                        const hashMatches = safeCompareHash(
                             current.otpHash,
                             submittedHash
-                        )) {
+                        );
+
+                        console.log(
+                            "PROCESSING HASH MATCH:",
+                            hashMatches
+                        );
+
+                        if (!hashMatches) {
+                            console.log(
+                                "TRANSACTION: PROCESSING HASH MISMATCH."
+                            );
+
                             return;
                         }
 
@@ -404,29 +489,58 @@ app.post(
                         return current;
                     }
 
-                    // Locked or expired.
+                    console.log(
+                        "TRANSACTION: INVALID STATUS:",
+                        current.status
+                    );
+
                     return;
                 },
                 undefined,
                 false
             );
 
-            // Always read the latest Firebase record.
+            console.log(
+                "TRANSACTION COMMITTED:",
+                transactionResult.committed
+            );
+
+            // ----------------------------------
+            // STEP 2: READ LATEST FIREBASE RECORD
+            // ----------------------------------
+
             const snap = await otpRef.get();
             const record = snap.val();
 
+            console.log("OTP RECORD FOUND:", !!record);
+
             if (!record) {
+                console.log("VERIFY FAILED: OTP RECORD NOT FOUND.");
+
                 return res.status(404).json({
                     success: false,
                     message: "OTP not found."
                 });
             }
 
+            console.log("OTP STATUS:", record.status);
+            console.log("OTP ATTEMPTS:", record.attempts);
+            console.log("OTP HASH EXISTS:", !!record.otpHash);
+
+            console.log(
+                "OTP HASH MATCH:",
+                safeCompareHash(
+                    record.otpHash,
+                    submittedHash
+                )
+            );
+
             // ----------------------------------
-            // STEP 2: CHECK OTP STATUS
+            // STEP 3: CHECK OTP STATUS
             // ----------------------------------
 
             if (record.status === "EXPIRED") {
+
                 return res.status(400).json({
                     success: false,
                     message: "OTP expired. Request a new OTP."
@@ -434,6 +548,7 @@ app.post(
             }
 
             if (record.status === "LOCKED") {
+
                 return res.status(429).json({
                     success: false,
                     message: "OTP locked. Request a new OTP."
@@ -441,6 +556,7 @@ app.post(
             }
 
             if (record.status === "COMPLETED") {
+
                 return res.status(409).json({
                     success: false,
                     message: "Payment already completed.",
@@ -449,8 +565,12 @@ app.post(
                 });
             }
 
-            // Wrong OTP: transaction commits with PENDING status.
             if (record.status === "PENDING") {
+
+                console.log(
+                    "VERIFY RESULT: INCORRECT OTP."
+                );
+
                 return res.status(400).json({
                     success: false,
                     message: "Incorrect OTP.",
@@ -462,17 +582,7 @@ app.post(
             }
 
             if (record.status !== "PROCESSING") {
-                return res.status(409).json({
-                    success: false,
-                    message: "OTP verification conflict."
-                });
-            }
 
-            // Ensure the submitted OTP is correct before resuming.
-            if (!safeCompareHash(
-                record.otpHash,
-                submittedHash
-            )) {
                 return res.status(409).json({
                     success: false,
                     message: "OTP verification conflict."
@@ -480,7 +590,26 @@ app.post(
             }
 
             // ----------------------------------
-            // STEP 3: CREATE IDEMPOTENT PAYMENT
+            // STEP 4: VERIFY PROCESSING HASH
+            // ----------------------------------
+
+            if (!safeCompareHash(
+                record.otpHash,
+                submittedHash
+            )) {
+
+                console.log(
+                    "VERIFY FAILED: PROCESSING HASH MISMATCH."
+                );
+
+                return res.status(409).json({
+                    success: false,
+                    message: "OTP verification conflict."
+                });
+            }
+
+            // ----------------------------------
+            // STEP 5: CREATE DEMO PAYMENT
             // ----------------------------------
 
             const paymentId = otpId;
@@ -513,10 +642,18 @@ app.post(
 
             const paymentResult = await paymentRef.transaction(
                 current => {
-                    // Create only once.
+
                     if (current) {
+                        console.log(
+                            "PAYMENT RECORD ALREADY EXISTS."
+                        );
+
                         return;
                     }
+
+                    console.log(
+                        "CREATING NEW DEMO PAYMENT RECORD."
+                    );
 
                     return paymentRecord;
                 },
@@ -524,8 +661,15 @@ app.post(
                 false
             );
 
-            // If it already exists, verify that it belongs
-            // to this same OTP transaction.
+            console.log(
+                "PAYMENT TRANSACTION COMMITTED:",
+                paymentResult.committed
+            );
+
+            // ----------------------------------
+            // STEP 6: VERIFY PAYMENT RECORD
+            // ----------------------------------
+
             const paymentSnap = await paymentRef.get();
             const existingPayment = paymentSnap.val();
 
@@ -538,6 +682,7 @@ app.post(
                 existingPayment.transactionId !== transactionId ||
                 existingPayment.userId !== uid
             ) {
+
                 return res.status(409).json({
                     success: false,
                     message: "Payment record conflict."
@@ -545,7 +690,7 @@ app.post(
             }
 
             // ----------------------------------
-            // STEP 4: COMPLETE OTP
+            // STEP 7: COMPLETE OTP
             // ----------------------------------
 
             await otpRef.update({
@@ -555,8 +700,12 @@ app.post(
                 otpHash: null
             });
 
+            console.log("OTP COMPLETED SUCCESSFULLY.");
+            console.log("DEMO PAYMENT SAVED SUCCESSFULLY.");
+            console.log("========== OTP VERIFY SUCCESS ==========");
+
             // ----------------------------------
-            // STEP 5: SUCCESS RESPONSE
+            // STEP 8: SUCCESS RESPONSE
             // ----------------------------------
 
             return res.json({
@@ -571,7 +720,10 @@ app.post(
             });
 
         } catch (error) {
-            console.error("Verification error:", error);
+
+            console.error("========== VERIFICATION ERROR ==========");
+            console.error(error);
+            console.error("========== VERIFICATION ERROR END ==========");
 
             return res.status(500).json({
                 success: false,
@@ -588,6 +740,10 @@ app.post(
 app.get("/", (req, res) => {
     res.send("Blood Management OTP Backend is running.");
 });
+
+// ======================================
+// SERVER START
+// ======================================
 
 app.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);
